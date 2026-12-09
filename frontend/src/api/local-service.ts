@@ -6,6 +6,9 @@ import { domainFor } from '@/domain'
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
 
+/** 默认每页条数：900 条样例下首开只渲染一页，名称检索命中的 300 条能一页列全。 */
+export const PAGE_SIZE = 300
+
 export function moduleMeta(key: string): ModuleMeta {
   const meta = MODULE_BY_KEY.get(key)
   if (!meta) {
@@ -24,14 +27,28 @@ export function filterRows(rows: EntryRow[], filters: Record<string, string>): E
   )
 }
 
-export function listEntries(key: string, filters: Record<string, string> = {}): PageResult {
+export function listEntries(
+  key: string,
+  filters: Record<string, string> = {},
+  page = 1,
+  size = PAGE_SIZE,
+): PageResult {
   const matched = filterRows(listRows(key), filters)
-  return { items: matched, total: matched.length, page: 1, size: matched.length }
+  const statusCounts: Record<string, number> = {}
+  for (const row of matched) {
+    const status = String(row.status)
+    statusCounts[status] = (statusCounts[status] ?? 0) + 1
+  }
+  const pageCount = Math.max(1, Math.ceil(matched.length / size))
+  const current = Math.min(Math.max(1, page), pageCount)
+  const items = matched.slice((current - 1) * size, current * size)
+  return { items, total: matched.length, page: current, size, statusCounts }
 }
 
-export function createEntry(key: string, values: Record<string, string>): ActionResult {
+export async function createEntry(key: string, values: Record<string, string>): Promise<ActionResult> {
   const meta = moduleMeta(key)
-  const missing = domainFor(key).validate(values)
+  const domain = await domainFor(key)
+  const missing = domain.validate?.(values) ?? []
   if (missing.length) {
     return { ok: false, message: `缺少必填字段：${missing.join('、')}` }
   }
@@ -40,6 +57,7 @@ export function createEntry(key: string, values: Record<string, string>): Action
   const entry: EntryRow = {
     id,
     ...Object.fromEntries(meta.fields.map((field) => [field, values[field]?.trim() ?? ''])),
+    ...(domain.createDefaults?.() ?? {}),
     status: meta.statuses[0],
     pending: true,
     abnormal: false,
@@ -48,9 +66,42 @@ export function createEntry(key: string, values: Record<string, string>): Action
   return { ok: true, message: `${meta.entity}已登记` }
 }
 
-export function runAction(key: string, id: number, action: string): ActionResult {
+export async function updateEntry(
+  key: string,
+  id: number,
+  values: Record<string, string>,
+): Promise<ActionResult> {
   const meta = moduleMeta(key)
-  const target = domainFor(key).actionTarget(action)
+  const rows = listRows(key)
+  const index = rows.findIndex((row) => Number(row.id) === id)
+  if (index < 0) {
+    return { ok: false, message: `没有找到编号为 ${id} 的${meta.entity}` }
+  }
+  const auto = new Set(meta.autoFields ?? [])
+  const merged: EntryRow = { ...rows[index] }
+  for (const field of meta.fields) {
+    if (!auto.has(field) && field in values) {
+      merged[field] = values[field]?.trim() ?? ''
+    }
+  }
+  const missing = meta.fields.slice(0, 3).filter((field) => !String(merged[field] ?? '').trim())
+  if (missing.length) {
+    return { ok: false, message: `缺少必填字段：${missing.join('、')}` }
+  }
+  const domain = await domainFor(key)
+  const result = domain.applyUpdate?.(rows[index], merged)
+  if (result?.issues?.length) {
+    return { ok: false, message: result.issues.join('；') }
+  }
+  const next = [...rows]
+  next[index] = result?.row ?? merged
+  saveRows(key, next)
+  return { ok: true, message: `${meta.entity}已更新` }
+}
+
+export async function runAction(key: string, id: number, action: string): Promise<ActionResult> {
+  const meta = moduleMeta(key)
+  const target = meta.actionTargets[action]
   if (!target) {
     return { ok: false, message: `${meta.entity}没有登记「${action}」这个动作` }
   }
@@ -66,9 +117,22 @@ export function runAction(key: string, id: number, action: string): ActionResult
       return { ok: false, message: hold.message }
     }
   }
+  const domain = await domainFor(key)
+  const gate = domain.actionGate?.(action, rows[index])
+  if (gate && !gate.ok) {
+    // 驳回也落盘（如办理结果），重开页面仍能查到这次办理。
+    if (gate.patch) {
+      const next = [...rows]
+      next[index] = { ...rows[index], ...gate.patch }
+      saveRows(key, next)
+    }
+    return { ok: false, message: gate.message ?? `${meta.entity}未通过「${action}」审批检查` }
+  }
   const lastStatus = meta.statuses[meta.statuses.length - 1]
   const updated: EntryRow = {
     ...rows[index],
+    ...(gate?.patch ?? {}),
+    ...(domain.actionPatch?.(action, rows[index]) ?? {}),
     status: target,
     pending: target !== lastStatus && target !== '已确认',
     abnormal: NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb)),

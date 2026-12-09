@@ -12,6 +12,37 @@ export const ACTION_RULES: Record<string, string> = {"启用规则": "已确认"
 
 const VALID_SCOPES = ['global', 'script', 'style', 'image', 'font', 'media', 'worker', 'navigation', 'document', 'fetch']
 
+function bumpVersion(version: string): string {
+  const match = /^v(\d+)$/.exec(version.trim())
+  return match ? `v${Number(match[1]) + 1}` : 'v2'
+}
+
+export function createDefaults(): Record<string, string> {
+  return { 范围版本: 'v1' }
+}
+
+/** 编辑规则：生效范围被更正时自动抬升范围版本，白名单核对快照随之失效。 */
+export function applyUpdate(prev: EntryRow, next: EntryRow): { row?: EntryRow; issues?: string[] } {
+  const issues: string[] = []
+  const scope = String(next['生效范围'] ?? '').trim().toLowerCase()
+  if (!VALID_SCOPES.includes(scope)) {
+    issues.push(`生效范围应为${VALID_SCOPES.join(',')}之一`)
+  }
+  const docId = String(next['稿件标识'] ?? '').trim()
+  if (!/^FILT-\d{4}$/.test(docId)) {
+    issues.push('稿件标识格式应为FILT-XXXX')
+  } else if (listRows(MODULE).some((row) => row['稿件标识'] === docId && Number(row.id) !== Number(prev.id))) {
+    issues.push(`稿件标识 ${docId} 已被使用`)
+  }
+  if (issues.length) return { issues }
+  const row: EntryRow = { ...next, 生效范围: scope }
+  const prevScope = String(prev['生效范围'] ?? '').trim().toLowerCase()
+  if (scope !== prevScope) {
+    row['范围版本'] = bumpVersion(String(prev['范围版本'] ?? 'v1'))
+  }
+  return { row }
+}
+
 export function validate(values: Record<string, string>): string[] {
   const missing = REQUIRED_FIELDS.filter((field) => !values[field]?.trim())
   const warnings: string[] = []

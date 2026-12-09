@@ -28,7 +28,7 @@
       </span>
     </p>
 
-    <form class="filter-bar" @submit.prevent="reload">
+    <form class="filter-bar" @submit.prevent="onSearch">
       <label v-for="field in filterFields" :key="field" class="filter-item">
         <span>{{ field }}</span>
         <input v-model="filters[field]" :data-testid="`filter-${field}`" :placeholder="`按${field}检索`" />
@@ -60,6 +60,17 @@
             >
               {{ action }}
             </button>
+            <button class="link" type="button" :data-testid="`edit-${row.id}`" @click="openEdit(row)">编辑</button>
+            <button
+              v-for="link in meta.links ?? []"
+              :key="link.label"
+              class="link"
+              type="button"
+              :data-testid="`link-${row.id}-${link.label}`"
+              @click="followLink(link, row)"
+            >
+              {{ link.label }}
+            </button>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -70,10 +81,20 @@
       </tbody>
     </table></div>
 
+    <div v-if="pageCount > 1" class="pager" data-testid="pager">
+      <button class="btn ghost" data-testid="prev-page" type="button" :disabled="page <= 1" @click="gotoPage(page - 1)">
+        上一页
+      </button>
+      <span data-testid="page-info">第 {{ page }} / {{ pageCount }} 页</span>
+      <button class="btn ghost" data-testid="next-page" type="button" :disabled="page >= pageCount" @click="gotoPage(page + 1)">
+        下一页
+      </button>
+    </div>
+
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
         <h3>登记{{ meta.entity }}</h3>
-        <label v-for="field in meta.fields" :key="field" class="create-field">
+        <label v-for="field in editableFields" :key="field" class="create-field">
           <span>{{ field }}</span>
           <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="meta.fields.slice(0, 3).includes(field)" />
         </label>
@@ -86,9 +107,26 @@
       </form>
     </div>
 
+    <div v-if="showEdit" class="modal-backdrop" data-testid="edit-modal">
+      <form class="modal" @submit.prevent="submitEdit">
+        <h3>编辑{{ meta.entity }}（编号 {{ editId }}）</h3>
+        <label v-for="field in editableFields" :key="field" class="create-field">
+          <span>{{ field }}</span>
+          <input v-model="editValues[field]" :data-testid="`edit-${field}`" :required="meta.fields.slice(0, 3).includes(field)" />
+        </label>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="showEdit = false">取消</button>
+          <button class="btn primary" data-testid="submit-edit" type="submit" :disabled="saving">
+            {{ saving ? '保存中…' : '保存修改' }}
+          </button>
+        </div>
+      </form>
+    </div>
+
     <footer class="page-foot">
-      <span>共 {{ total }} 条{{ meta.name }}记录</span>
-      <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
+      <span>共 {{ total }} 条{{ meta.name }}记录 · 每页 {{ pageSize }} 条</span>
+      <span v-if="errorMessage" class="error-text" data-testid="error-text">{{ errorMessage }}</span>
+      <span v-else-if="notice" class="notice-text" data-testid="notice-text">{{ notice }}</span>
     </footer>
   </section>
 </template>
@@ -97,41 +135,64 @@
 import { computed, onMounted, ref } from 'vue'
 
 import {
+  PAGE_SIZE,
   createEntry,
   downloadEntries,
   listEntries,
   moduleMeta,
   runAction as applyAction,
+  updateEntry,
 } from '@/api/local-service'
-import type { EntryRow } from '@/data/types'
+import type { EntryRow, ModuleLink } from '@/data/types'
+import { navigate, route } from '@/router'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
+const page = ref(1)
+const pageSize = PAGE_SIZE
+const statusCounts = ref<Record<string, number>>({})
 const errorMessage = ref('')
+const notice = ref('')
 const filters = ref<Record<string, string>>({})
-const filterFields = meta.fields.slice(0, 3)
+const filterFields = meta.filterFields ?? meta.fields.slice(0, 3)
+const editableFields = meta.fields.filter((field) => !(meta.autoFields ?? []).includes(field))
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+const showEdit = ref(false)
+const saving = ref(false)
+const editId = ref(0)
+const editValues = ref<Record<string, string>>({})
+
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
-  { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
+  { label: meta.metrics[1], value: statusCounts.value[meta.statuses[1]] ?? 0 },
   {
     label: meta.metrics[2],
-    value: rows.value.filter((row) => row.status === (meta.statuses.includes('已确认') ? '已确认' : meta.statuses[meta.statuses.length - 1])).length,
+    value:
+      statusCounts.value[meta.statuses.includes('已确认') ? '已确认' : meta.statuses[meta.statuses.length - 1]] ?? 0,
   },
 ])
 const statusSummary = computed(() =>
-  meta.statuses.map((status) => ({
-    status,
-    count: rows.value.filter((row) => String(row.status) === status).length,
-  })),
+  meta.statuses.map((status) => ({ status, count: statusCounts.value[status] ?? 0 })),
 )
+const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 
 function resetFilters() {
   filters.value = {}
+  page.value = 1
+  void reload()
+}
+
+function onSearch() {
+  page.value = 1
+  void reload()
+}
+
+function gotoPage(target: number) {
+  page.value = target
   void reload()
 }
 
@@ -144,19 +205,30 @@ async function exportRows() {
   }
 }
 
+function basisPrefill(): Record<string, string> {
+  const basis = route.query.basis
+  return basis && meta.fields.includes('依据规则') ? { 依据规则: basis } : {}
+}
+
 function openCreate() {
-  createValues.value = Object.fromEntries(meta.fields.map((field) => [field, '']))
+  createValues.value = {
+    ...Object.fromEntries(editableFields.map((field) => [field, ''])),
+    ...basisPrefill(),
+  }
   errorMessage.value = ''
+  notice.value = ''
   showCreate.value = true
 }
 
 async function submitCreate() {
   creating.value = true
   errorMessage.value = ''
+  notice.value = ''
   try {
     const result = await createEntry(meta.key, createValues.value)
     if (!result.ok) throw new Error(result.message)
     showCreate.value = false
+    notice.value = result.message
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '登记失败'
@@ -165,11 +237,44 @@ async function submitCreate() {
   }
 }
 
+function openEdit(row: EntryRow) {
+  editId.value = Number(row.id)
+  editValues.value = Object.fromEntries(editableFields.map((field) => [field, String(row[field] ?? '')]))
+  errorMessage.value = ''
+  notice.value = ''
+  showEdit.value = true
+}
+
+async function submitEdit() {
+  saving.value = true
+  errorMessage.value = ''
+  notice.value = ''
+  try {
+    const result = await updateEntry(meta.key, editId.value, editValues.value)
+    if (!result.ok) throw new Error(result.message)
+    showEdit.value = false
+    notice.value = result.message
+    await reload()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '保存失败'
+  } finally {
+    saving.value = false
+  }
+}
+
+function followLink(link: ModuleLink, row: EntryRow) {
+  const param = encodeURIComponent(String(row[link.paramField] ?? ''))
+  navigate(`/${link.target}?basis=${param}`)
+}
+
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
+  notice.value = ''
   try {
     const result = await applyAction(meta.key, Number(row.id), action)
-    if (!result.ok) throw new Error(result.message)
+    // 驳回也会落盘办理结果，无论成败都刷新列表。
+    if (result.ok) notice.value = result.message
+    else errorMessage.value = result.message
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
@@ -179,16 +284,24 @@ async function runAction(action: string, row: EntryRow) {
 let requestNumber = 0
 async function reload() {
   const current = ++requestNumber
-  errorMessage.value = ''
   try {
-    const payload = await listEntries(meta.key, filters.value)
+    const payload = await listEntries(meta.key, filters.value, page.value, pageSize)
     if (current !== requestNumber) return
     rows.value = payload.items
     total.value = payload.total
+    page.value = payload.page
+    statusCounts.value = payload.statusCounts
   } catch (error) {
     if (current === requestNumber) errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
   }
 }
 
-onMounted(reload)
+onMounted(() => {
+  // 从拦截规则带依据跳转进来时，直接按依据规则过滤，不用再指定一次。
+  const basis = route.query.basis
+  if (basis && filterFields.includes('依据规则')) {
+    filters.value = { ...filters.value, 依据规则: basis }
+  }
+  void reload()
+})
 </script>

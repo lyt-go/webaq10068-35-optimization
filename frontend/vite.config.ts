@@ -21,5 +21,7 @@ export default defineConfig({
     outDir: 'dist',
     rollupOptions: { input: { app: 'index.html', desk: 'desk.html' } },
     sourcemap: process.env.INTERNAL_DEBUG === '1' ? 'hidden' : false,
+    // 现代浏览器原生支持 modulepreload，关掉 polyfill 省一个首开脚本请求
+    modulePreload: { polyfill: false },
   },
 })
